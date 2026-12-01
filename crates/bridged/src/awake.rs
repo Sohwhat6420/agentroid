@@ -296,7 +296,14 @@ struct Dev {
     /// connection id -> last call (unix ms).
     conns: HashMap<u64, u64>,
     held: bool,
+    /// A restore that did not put every value back, since when (unix ms): retried on every idle
+    /// sweep and on the phone's next call, until it works (1 Dec 2026, the S24 left at 30 min).
+    pending: Option<u64>,
 }
+
+/// Finds the adb serial a phone answers on now, from its hardware serial (`ro.serialno`). A
+/// wireless-debugging phone changes its mDNS name, so a stored adb serial can go stale.
+pub type Resolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// One per daemon.
 pub struct SessionAwake {
@@ -320,6 +327,9 @@ pub struct SessionAwake {
     notifier: Mutex<Option<Arc<dyn Notifier + Send + Sync>>>,
     /// Pushes waiting until no lock is held (a push can take seconds): (alert id, phone, text).
     outbox: Mutex<Vec<(String, String, String)>>,
+    /// Where a pending restore looks for the phone's live adb serial ([`Self::set_resolver`]);
+    /// without one, `adb devices` through the guarded runner.
+    resolver: Mutex<Option<Resolver>>,
 }
 
 /// One queued piece of work for the worker, in arrival order.
@@ -367,7 +377,37 @@ impl SessionAwake {
             alert_file: Mutex::new(None),
             notifier: Mutex::new(None),
             outbox: Mutex::new(Vec::new()),
+            resolver: Mutex::new(None),
         }
+    }
+
+    /// Look up a phone's live adb serial here (tests; the daemon uses `adb devices`).
+    pub fn set_resolver(&self, r: Resolver) {
+        *lock(&self.resolver) = Some(r);
+    }
+
+    /// The adb serial the phone with hardware serial `key` answers on now, if any: `adb devices`,
+    /// then `getprop ro.serialno` on each online one (both pass the guard, the protected phone
+    /// included).
+    fn live_serial(&self, key: &str) -> Option<String> {
+        if let Some(r) = lock(&self.resolver).clone() {
+            return r(key);
+        }
+        use agentroid_adb_link::runner::Runner;
+        let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let out = self.runner.run(&argv(&["devices", "-l"]), 5_000).ok()?;
+        agentroid_adb_link::parse::parse_devices(&out.stdout)
+            .into_iter()
+            .filter(|l| l.state == "device")
+            .find(|l| {
+                self.runner
+                    .run(
+                        &argv(&["-s", &l.serial, "shell", "getprop ro.serialno"]),
+                        5_000,
+                    )
+                    .is_ok_and(|o| o.stdout.trim().eq_ignore_ascii_case(key))
+            })
+            .map(|l| l.serial)
     }
 
     /// Push alerts here too (the daemon: [`NtfyNotifier`]; tests: a recorder).
@@ -684,12 +724,19 @@ impl SessionAwake {
             mode,
             conns: HashMap::new(),
             held: false,
+            pending: None,
         });
         d.serial = serial.to_string();
         d.mode = mode;
         d.conns.insert(conn, now);
         if d.held {
             return;
+        }
+        if d.pending.is_some() {
+            // the phone is back, maybe under a new adb name: the old values go back first
+            if self.restore(key, d, "retry: the phone is back") {
+                d.pending = None;
+            }
         }
         d.held = true; // one attempt per hold, success or not: a refusal is not retried on every call
         let phone = AdbPhone::new(&self.runner, serial.to_string());
@@ -709,9 +756,13 @@ impl SessionAwake {
                     );
                 }
                 Ok(_) => {}
-                Err(e) => self.note(format!(
-                    "stay-awake: leftover-lease check on {key} failed: {e}"
-                )),
+                Err(e) => {
+                    // not swept: the next contact with this phone looks again
+                    lock(&self.swept).remove(key);
+                    self.note(format!(
+                        "stay-awake: leftover-lease check on {key} failed: {e}"
+                    ))
+                }
             }
         }
         let owner = Owner::here(AWAKE_JOB, session_of(key));
@@ -730,9 +781,31 @@ impl SessionAwake {
         }
     }
 
-    fn restore(&self, key: &str, d: &Dev, why: &str) {
+    /// Put a phone's values back. A failure (the phone unreachable, an unverified write) leaves the
+    /// restore pending, to be retried; true when nothing is left to put back.
+    fn restore(&self, key: &str, d: &mut Dev, why: &str) -> bool {
         let phone = AdbPhone::new(&self.runner, d.serial.clone());
-        match lock(&self.mgr).restore_session(&phone, d.mode, &session_of(key)) {
+        let res = lock(&self.mgr).restore_session(&phone, d.mode, &session_of(key));
+        let ok = match &res {
+            Ok(rs) => !rs.iter().any(|(_, st)| {
+                matches!(
+                    st,
+                    RestoreStatus::Unreachable | RestoreStatus::Refused | RestoreStatus::Error(_)
+                )
+            }),
+            Err(_) => false,
+        };
+        if ok {
+            if let Some(since) = d.pending.take() {
+                let mins = self.cfg.clock.unix_ms().saturating_sub(since) / 60_000;
+                self.note(format!(
+                    "stay-awake: the pending restore on {key} worked after {mins} min ({why})"
+                ));
+            }
+        } else if d.pending.is_none() {
+            d.pending = Some(self.cfg.clock.unix_ms());
+        }
+        match res {
             Ok(rs) => {
                 let what: Vec<String> = rs
                     .iter()
@@ -750,8 +823,23 @@ impl SessionAwake {
                 ));
                 self.check_restores(key, &phone, &rs, why);
             }
-            Err(e) => self.note(format!("stay-awake: restore on {key} ({why}) failed: {e}")),
+            Err(e) => {
+                self.note(format!("stay-awake: restore on {key} ({why}) failed: {e}"));
+                // the whole restore failed (the phone was not found): the values Agentroid wrote
+                // are still on it, so this is worth an alert whatever they are
+                self.alert(
+                    key,
+                    "restore|failed",
+                    format!(
+                        "The screen values on {} could not be put back ({why}): the phone was not \
+                         reachable. Agentroid retries every idle sweep and whenever the phone is \
+                         reached again, under any adb name.",
+                        who(key)
+                    ),
+                );
+            }
         }
+        ok
     }
 
     /// A connection ended: phones no other session is using get their values back.
@@ -768,7 +856,8 @@ impl SessionAwake {
         self.flush_pushes();
     }
 
-    /// Drop sessions idle for `idle_ms`; phones left with none get their values back.
+    /// Drop sessions idle for `idle_ms`; phones left with none get their values back. A pending
+    /// restore is tried again, on the adb serial the phone answers on now.
     pub fn sweep_idle(&self) {
         let now = self.cfg.clock.unix_ms();
         let idle = self.cfg.idle_ms;
@@ -779,10 +868,22 @@ impl SessionAwake {
                 if d.conns.is_empty() && d.held {
                     self.restore(key, d, "idle");
                     d.held = false;
+                } else if !d.held && d.pending.is_some() {
+                    if let Some(s) = self.live_serial(key) {
+                        d.serial = s;
+                        self.restore(key, d, "retry");
+                    }
                 }
             }
         }
         self.flush_pushes();
+    }
+
+    /// Whether a restore on this phone is waiting to be retried (tests, `devices.list`).
+    pub fn is_pending(&self, key: &str) -> bool {
+        lock(&self.devs)
+            .get(key)
+            .is_some_and(|d| d.pending.is_some())
     }
 
     /// The daemon is stopping: what is queued runs first, then every phone gets its values back.
@@ -1591,5 +1692,91 @@ mod tests {
             1,
             "{bodies:?}"
         );
+    }
+
+    /// The phone drops off wireless adb (its mDNS name goes) before the idle restore.
+    fn drop_off(r: &Rig) {
+        r.phone.state().tokens.retain(|t| t != ADB);
+    }
+
+    const NEW_ADB: &str = "adb-AWAKETEST01-NEW._adb-tls-connect._tcp";
+
+    /// It comes back under a new adb name.
+    fn come_back(r: &Rig) {
+        r.phone.state().tokens.push(NEW_ADB.to_string());
+    }
+
+    fn resolve_new(a: &SessionAwake, r: &Rig) {
+        let ph = r.phone.clone();
+        a.set_resolver(Arc::new(move |key: &str| {
+            let s = ph.state();
+            (key == s.hw_serial && s.tokens.iter().any(|t| t == NEW_ADB))
+                .then(|| NEW_ADB.to_string())
+        }));
+    }
+
+    // 1 Dec 2026, field note e452885b: the S24's idle restore failed on a stale mDNS name and was
+    // never tried again, so its screen timeout stayed at 30 min for over a week.
+    #[test]
+    fn a_failed_idle_restore_is_retried_on_the_new_adb_name_when_the_phone_comes_back() {
+        let r = rig("retry-sweep");
+        let a = awake(&r);
+        resolve_new(&a, &r);
+        let p = with_pushes(&a);
+        a.touch(1, PHONE, ADB, DeviceMode::Full);
+        drop_off(&r);
+        r.clock.advance(61_000);
+        a.sweep_idle();
+        assert!(!a.is_held(PHONE));
+        assert!(a.is_pending(PHONE), "the failed restore is kept");
+        assert_eq!(records(&r), 2, "the lease records stay");
+        assert_eq!(
+            lock(&p.0)
+                .iter()
+                .filter(|x| x.2.contains("could not be put back"))
+                .count(),
+            1,
+            "a failed restore is alerted"
+        );
+        // still gone: the sweep tries and changes nothing
+        r.clock.advance(60_000);
+        a.sweep_idle();
+        assert!(a.is_pending(PHONE));
+        come_back(&r);
+        r.clock.advance(60_000);
+        a.sweep_idle();
+        assert_eq!(values(&r), original(), "the values are back");
+        assert_eq!(records(&r), 0);
+        assert!(!a.is_pending(PHONE));
+        let notes = a.take_notes();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("pending restore on") && n.contains("worked")),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn a_session_reaching_the_phone_again_puts_the_old_values_back_first() {
+        let r = rig("retry-touch");
+        let a = awake(&r);
+        a.touch(1, PHONE, ADB, DeviceMode::Full);
+        drop_off(&r);
+        r.clock.advance(61_000);
+        a.sweep_idle();
+        assert!(a.is_pending(PHONE));
+        come_back(&r);
+        a.touch(2, PHONE, NEW_ADB, DeviceMode::Full);
+        assert!(!a.is_pending(PHONE), "restored before the new lease");
+        assert!(a.is_held(PHONE));
+        assert_eq!(values(&r), held_values());
+        a.leave(2);
+        assert_eq!(
+            values(&r),
+            original(),
+            "the true original, not the held value"
+        );
+        assert_eq!(records(&r), 0);
     }
 }
