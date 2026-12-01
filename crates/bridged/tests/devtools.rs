@@ -817,7 +817,7 @@ fn a_doctor_call_holds_the_screen_awake_and_the_session_ending_restores_it() {
         assert!(r["result"].is_object(), "{r}");
         // the hold runs on stay-awake's worker, so the call did not wait for it
         for _ in 0..200 {
-            if held().1.as_deref() == Some("7") {
+            if held() == (Some("1800000".into()), Some("7".into())) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -828,9 +828,11 @@ fn a_doctor_call_holds_the_screen_awake_and_the_session_ending_restores_it() {
             (Some("1800000".into()), Some("7".into())),
             "{notes:?}"
         );
+        // The restore writes the two keys one after the other, so wait for both: waiting on the first
+        // alone read (30000, 7) between the writes on Windows CI (run 46590573924, 1 Dec 2026).
         drop(c); // the session ends: the restore runs on its own thread
         for _ in 0..200 {
-            if held().0.as_deref() == Some("30000") {
+            if held() == (Some("30000".into()), Some("0".into())) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
