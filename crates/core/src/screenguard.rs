@@ -2332,6 +2332,12 @@ pub fn uri_findings(uri: &str) -> Vec<Finding> {
     let mut out = Vec::new();
     match scheme {
         "intent" => out.push(f(Kind::Security, "intent: URIs can start any component")),
+        // Treat encoded app intents like intent: even when the current launch path passes
+        // them as raw -d data. Their package/action must not bypass the launch guard.
+        "android-app" => out.push(f(
+            Kind::Security,
+            "android-app: URIs can encode app intents",
+        )),
         "upi" | "paypal" | "venmo" | "cashme" | "bitcoin" | "ethereum" | "paynow" | "alipays"
         | "weixin" | "gpay" | "tez" | "phonepe" | "paytmmp" => {
             out.push(f(Kind::Payment, "payment scheme"))
