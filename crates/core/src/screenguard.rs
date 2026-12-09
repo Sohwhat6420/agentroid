@@ -1373,6 +1373,11 @@ fn quote(s: &str) -> String {
     format!("{t:?}")
 }
 
+/// Label app-controlled words as data wherever they appear in an approval or audit entry.
+fn screen_quote(s: &str) -> String {
+    format!("screen text: {}", quote(s))
+}
+
 /// Luhn-valid run of 13 to 19 digits (spaces and dashes allowed between digit groups).
 pub fn has_card_number(text: &str) -> bool {
     // a run of digits with single spaces or dashes between groups; the WHOLE run must be 13-19
@@ -1514,7 +1519,7 @@ impl Target {
             let lab = |k: Kind, p: &str| Finding {
                 kind: k,
                 rule: "label",
-                evidence: format!("{} matches {p:?}", quote(l)),
+                evidence: format!("{} matches {p:?}", screen_quote(l)),
             };
             if let Some(p) = first_match(l, FACTORY_RESET, false) {
                 out.push(lab(Kind::FactoryReset, p));
@@ -1553,7 +1558,7 @@ impl Target {
             out.push(Finding {
                 kind: Kind::Credential,
                 rule: "password_field",
-                evidence: format!("password field {}", quote(&self.shown)),
+                evidence: format!("password field {}", screen_quote(&self.shown)),
             });
         }
         for l in &self.labels {
@@ -1561,7 +1566,7 @@ impl Target {
                 out.push(Finding {
                     kind: Kind::Credential,
                     rule: "credential_field",
-                    evidence: format!("field {} matches {p:?}", quote(l)),
+                    evidence: format!("field {} matches {p:?}", screen_quote(l)),
                 });
             }
         }
@@ -1846,11 +1851,12 @@ pub fn classify(tree: &Tree<'_>) -> ScreenReport {
             }
             let s = norm(raw);
             if let Some(p) = first_match(&s, INJECTION, false) {
-                r.injection.push(format!("{} matches {p:?}", quote(raw)));
+                r.injection
+                    .push(format!("{} matches {p:?}", screen_quote(raw)));
             }
             if r.code_prompt.is_none() {
                 if let Some(p) = first_match(&s, CREDENTIAL, false) {
-                    r.code_prompt = Some(format!("{} matches {p:?}", quote(raw)));
+                    r.code_prompt = Some(format!("{} matches {p:?}", screen_quote(raw)));
                 }
             }
             let push = |r: &mut ScreenReport, k: Kind, rule: &'static str, p: &str| {
@@ -1858,7 +1864,7 @@ pub fn classify(tree: &Tree<'_>) -> ScreenReport {
                     r.screen.push(Finding {
                         kind: k,
                         rule,
-                        evidence: format!("{} matches {p:?}", quote(raw)),
+                        evidence: format!("{} matches {p:?}", screen_quote(raw)),
                     });
                 }
             };
@@ -1905,7 +1911,7 @@ pub fn classify(tree: &Tree<'_>) -> ScreenReport {
                 r.screen.push(Finding {
                     kind: Kind::Payment,
                     rule: "screen_text",
-                    evidence: format!("{} (swipe-to-pay control)", quote(raw)),
+                    evidence: format!("{} (swipe-to-pay control)", screen_quote(raw)),
                 });
             }
         }
@@ -2035,7 +2041,7 @@ pub fn decide(screen: Option<&Screen<'_, '_>>, call: &Call, touch: Touch) -> Dec
         Touch::At(x, y) | Touch::SwipeFrom(x, y) => {
             let t = sc.target_at(x, y);
             let shown = if t.node.is_some() {
-                format!("{} at ({x},{y})", quote(&t.shown))
+                format!("{} at ({x},{y})", screen_quote(&t.shown))
             } else {
                 format!("blank point ({x},{y})")
             };
@@ -2096,7 +2102,7 @@ pub fn decide(screen: Option<&Screen<'_, '_>>, call: &Call, touch: Touch) -> Dec
                 _ => ("", false),
             };
             let shown = t.as_ref().map_or("the focused field".to_string(), |t| {
-                format!("field {}", quote(&t.shown))
+                format!("field {}", screen_quote(&t.shown))
             });
             let shown = format!("{shown}, {} chars", text.chars().count());
             let mut fs: Vec<Finding> = t.as_ref().map(Target::type_findings).unwrap_or_default();
@@ -2156,7 +2162,7 @@ pub fn decide(screen: Option<&Screen<'_, '_>>, call: &Call, touch: Touch) -> Dec
             let shown = format!(
                 "key {name} on {}",
                 t.as_ref()
-                    .map_or("no focused node".to_string(), |t| quote(&t.shown))
+                    .map_or("no focused node".to_string(), |t| screen_quote(&t.shown))
             );
             let mut fs: Vec<Finding> = t.as_ref().map(Target::tap_findings).unwrap_or_default();
             let lower = name.to_ascii_lowercase();
@@ -2385,7 +2391,8 @@ pub fn injection_only(tree: &Tree<'_>) -> ScreenReport {
                 continue;
             }
             if let Some(p) = first_match(&norm(raw), INJECTION, false) {
-                r.injection.push(format!("{} matches {p:?}", quote(raw)));
+                r.injection
+                    .push(format!("{} matches {p:?}", screen_quote(raw)));
             }
         }
     }

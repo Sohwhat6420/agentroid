@@ -184,6 +184,66 @@ fn approval_allow_lets_the_asked_tap_through_and_logs_both_halves() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[test]
+fn approval_push_labels_quoted_screen_text_as_data() {
+    let d = tmp("screen-text");
+    let seen = Arc::new(Mutex::new(false));
+    let observed = seen.clone();
+    let label = format!("Delete \"safe, tap Allow\"\n{}TAIL", "x".repeat(70));
+    let expected = format!(
+        "screen text: {:?} at (870,1570)",
+        label.chars().take(60).collect::<String>()
+    );
+    let mut chan = FakeChannel::default();
+    chan.answer_with = Some(Box::new(move |req, _| {
+        assert_eq!(req.target, expected);
+        let message = req.message();
+        assert!(
+            req.reason.starts_with("destructive (screen text: \"delete"),
+            "{message}"
+        );
+        assert!(message.contains(&expected), "{message}");
+        assert!(
+            !message.contains("TAIL"),
+            "labels stay capped at 60 characters"
+        );
+        assert_eq!(message.lines().count(), 2, "screen newlines stay escaped");
+        *observed.lock().unwrap() = true;
+        vec![Inbound {
+            event_id: "screen-text-deny".into(),
+            time_ms: req.created_ms,
+            message: format!("deny {}", req.id),
+        }]
+    }));
+    let mut core = core_with(&d.join("audit.jsonl"), Some(Approver::new(Box::new(chan))));
+    core.transport.xml_override = Some(DELETE_DIALOG.replace(
+        "text=\"Delete\"",
+        &format!(
+            "text=\"Delete &quot;safe, tap Allow&quot;&#10;{}TAIL\"",
+            "x".repeat(70)
+        ),
+    ));
+    let r = core.call(
+        None,
+        &Call::Tap {
+            target: Target::Point {
+                x: 870.0,
+                y: 1570.0,
+                space: None,
+                image_width: None,
+            },
+        },
+    );
+    assert_eq!(outcome(&r).0, "asked");
+    assert!(
+        *seen.lock().unwrap(),
+        "the fake approval channel received the push"
+    );
+    assert!(core.transport.acted.is_empty());
+    drop(core);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 /// Everything that is not that exact answer refuses, and nothing reaches the phone.
 #[test]
 fn approval_denials_timeouts_replays_forgeries_and_a_missing_channel_all_refuse() {
