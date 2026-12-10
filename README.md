@@ -15,7 +15,7 @@ Agentroid is an MCP server (MCP is the plug-in standard AI agents use for tools)
 [![Runs on Windows 11](https://img.shields.io/badge/runs%20on-Windows%2011-167C4A?labelColor=0A1410)](#quick-start)
 [![Tested on a POCO X6 Pro, Android 15](https://img.shields.io/badge/tested%20on-POCO%20X6%20Pro%20%C2%B7%20Android%2015-167C4A?labelColor=0A1410)](#works-on)
 
-[Quick start](#quick-start) · [What one look costs](#what-one-look-costs) · [Works on](#works-on) · [How it works](#how-it-works) · [Safety](#safety) · [Docs](#docs)
+[Quick start](#quick-start) · [What one look costs](#what-one-look-costs) · [Works on](#works-on) · [How it works](#how-it-works) · [Device targeting](#device-targeting) · [Docs](#docs)
 
 <!-- DEMO SLOT. When docs/media/demo-poco.gif exists, point this image at it and rewrite the alt text and the caption below to match that recording. -->
 <p align="center">
@@ -314,15 +314,9 @@ Agentroid is an MCP server (MCP is the plug-in standard AI agents such as Claude
 
 </details>
 
-## Safety
+## Device targeting
 
-An agent with a phone in its hands needs limits that it cannot talk its way past, so the checks live in the daemon and not in a prompt. Nothing is driven unless you allowed that phone by serial number. Every action is checked against what is on the screen at that moment: payments, banking apps, factory resets and typing into password or one-time-code fields are refused, and sending, deleting, installing and permission dialogs are refused unless you approve them from another device (an optional approval channel). There is no free shell: the only shell commands that run are read-only diagnostics from a fixed list, and anything else is refused. Every decision goes into a hash-chained log, which shows if anyone edits it afterwards. The guard is plain rules, so it has blind spots: what it catches, what it misses and the red-team results are published in [docs/SAFETY.md](docs/SAFETY.md). Use it on phones you own or are allowed to test.
-
-<p align="center">
-  <img src="docs/media/demo-2.gif" width="760" alt="A real recording of three diagnostic calls. Reading the battery state runs. Clearing an app's data and changing a setting are each refused with a reason before anything reaches the phone.">
-</p>
-
-<p align="center"><sub>A read-only check runs; two commands that would change the phone are refused before they reach it. Paced for reading.</sub></p>
+Agentroid focuses on token efficiency, speed and deterministic device targeting rather than prompt-level guesswork. Nothing is driven unless you name its hardware serial (`--allow-serial` or `allow.txt` in `%LOCALAPPDATA%\agentroid`) or pass `--allow-emulators`, so multiple connected phones never fall back to `devices[0]`. Each MCP session acquires an exclusive per-device lease while acting, and diagnostics and run journals are logged locally so you can inspect every step and token count.
 
 ## Status and limits
 
@@ -343,7 +337,6 @@ Agentroid is a preview (0.1.0). It works and is tested, but it is not 1.0.
 ## Docs
 
 - [docs/REFERENCE.md](docs/REFERENCE.md): every feature, the full setup notes and troubleshooting.
-- [docs/SAFETY.md](docs/SAFETY.md): how the screen guard decides, and its published red-team results.
 - [docs/BENCHMARK.md](docs/BENCHMARK.md): the AndroidWorld runs so far.
 - [docs/CONNECTION-KEEPER.md](docs/CONNECTION-KEEPER.md): the Android module that brings wireless adb back after a Wi-Fi drop or a reboot.
 - [docs/media/src](docs/media/src): the scripts that draw the pictures on this page from the measured figures, and the raw token counts. The banner's phone body and desk are a generated picture; the screen in it is a real screenshot.
