@@ -172,7 +172,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: "open_app",
-    description: "Launch an app by package name.",
+    description: "Launch an app by package name; says what is in front after.",
     input: act({ package: S }, ["package"], false),
     data: TEXT,
     read: false, minimal: false, route: "device_call", daemon: "served",
@@ -200,7 +200,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: "wait",
-    description: "Wait up to 100 seconds for the screen to settle.",
+    description: "Wait up to 10 seconds. Reads nothing.",
     input: obj({ device: DEVICE, seconds: { type: "number", minimum: 0, maximum: 100 } }, ["seconds"]),
     data: TEXT,
     read: true, minimal: false, route: "device_call", daemon: "served",
@@ -274,7 +274,7 @@ Workflow:
 1. list_devices. With one phone connected, device may be left out; with several you must name one. The server never picks for you.
 2. look (screenshot plus UI tree) or ui_tree to see the screen. Prefer ui_tree and indexes over pixel coordinates.
 3. Act with tap, type_text, key, swipe, scroll, open_app and the rest. The server takes the lease for you; only one session may hold a phone, and a second one is refused with the holder's name.
-4. After an action, read focus_changed in the header. If a dialog or overlay took focus, deal with it before going on.
+4. "sent" means the effect was NOT checked: look, or pass verify. Launch tools name what is in front. focus_changed is read once, right after the action: if a dialog took focus, deal with it first; a slow window shows on the next read.
 
 Options on acting tools: require (elements that must be on screen first), retry (0 to 3; repeats only reads, set_value and open_app, never a tap or key) and verify (an element expected afterwards; after a tap or long_press the screen must also have changed, and after type_text the element must still be there 150 and 600 ms later) are passed to the daemon, which enforces them. If one fails you get an error; do not assume the action worked.
 
@@ -286,7 +286,7 @@ Device modes: full allows everything; helper allows only gestures, keys and typi
 
 doctor takes read-only commands from an allowlist (dumpsys <service> with no arguments for a few services, getprop, settings get, pm list and similar). Anything that changes state is refused.
 
-Jobs: job_start runs a flow in the background and returns a run_id at once; then poll job_status, which adds the receipt once the job has ended. For a short fixed sequence pass steps (flow steps, no flow file) with app and mode sync: it stops at the first failure and returns a row per step. When a job ends stuck or done the server sends one phone push, and a result carries a line starting "SESSION ACTION": tell the user about that job yourself; the server never does.
+Jobs: job_start runs a flow in the background and returns a run_id at once; then poll job_status, which adds the receipt once the job has ended. For a short fixed sequence pass steps (flow steps, no flow file) with app and mode sync: it stops at the first failure and returns a row per step (sent = not checked). When a job ends stuck or done the server sends one phone push, and a result carries a line starting "SESSION ACTION": tell the user about that job yourself; the server never does.
 
 No call runs longer than 110 seconds. If a call times out, look again before repeating the action: it may have happened.`;
 

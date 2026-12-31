@@ -1215,7 +1215,23 @@ fn run_steps_runs_ten_steps_in_order_and_answers_with_one_row_each() {
             ["s1", "s2", "s3", "named", "s5", "s6", "s7", "s8", "s9", "s10"],
             "unnamed steps are numbered by position"
         );
-        assert!(rows.iter().all(|x| x["status"] == "done"), "{rows:?}");
+        // a tap with no post-condition is `sent`, never `done`; the asserts read the screen
+        let sent = rows.iter().filter(|x| x["status"] == "sent").count();
+        assert_eq!(sent, taps(&h), "{rows:?}");
+        assert!(
+            rows.iter().all(|x| match x["status"].as_str().unwrap() {
+                "sent" => x["note"].as_str().unwrap().starts_with("tap sent: "),
+                s => s == "done",
+            }),
+            "{rows:?}"
+        );
+        assert!(
+            r["line"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("10 of 10 steps run, {sent} sent and not checked")),
+            "{r}"
+        );
         assert_eq!(r["receipt"]["steps_planned"], 10);
         assert_eq!(r["receipt"]["steps_done"], 10);
         assert_eq!(r["detail"]["outcome"], "done");
@@ -1250,7 +1266,7 @@ fn run_steps_stops_at_the_first_failure_and_never_acts_after_it() {
         );
         let rows = r["steps"].as_array().unwrap();
         let st = |i: usize| rows[i]["status"].as_str().unwrap();
-        assert_eq!((st(0), st(1), st(2)), ("done", "done", "done"), "{rows:?}");
+        assert_eq!((st(0), st(1), st(2)), ("done", "sent", "sent"), "{rows:?}");
         assert_eq!(
             st(3),
             "failed",
@@ -1536,7 +1552,11 @@ fn a_recorded_run_replays_five_of_five_from_its_flow_file() {
         let rc2 = a.ok("job.receipt", json!({ "run_id": id2 })).await;
         let rows = rc2["steps"].as_array().unwrap();
         assert_eq!(rows.len(), 5, "{rc2}");
-        assert!(rows.iter().all(|r| r["status"] == "done"), "{rc2}");
+        assert!(
+            rows.iter()
+                .all(|r| r["status"] == "done" || r["status"] == "sent"),
+            "{rc2}"
+        );
         assert_eq!(taps(&h), 6, "the replay sent the same three taps again");
         assert!(
             rc2.get("recording").is_none(),

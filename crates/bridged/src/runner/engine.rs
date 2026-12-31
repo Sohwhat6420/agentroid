@@ -868,7 +868,7 @@ impl<'r, D: Driver + ?Sized> Run<'r, '_, D> {
             .filter(|n| matches!(n.kind, Kind::Verify | Kind::Require));
         let verdict: Result<String, String> = if post_kind != "none" {
             match self.check_post(step, vars) {
-                Ok(()) => Ok(format!("its post-condition {post_kind} holds")),
+                Ok(_) => Ok(format!("its post-condition {post_kind} holds")),
                 Err(Fail::Stop(s)) => return Err(s),
                 Err(Fail::Retry(why) | Fail::Fatal(why)) => Err(why),
             }
