@@ -1141,6 +1141,10 @@ impl<T: Transport, C: Clock> Core<T, C> {
                 if let Some(l) = f.locked {
                     h.lock = Some(if l { "locked" } else { "unlocked" }.to_string());
                 }
+                if h.battery.is_none() && h.powered.is_none() && h.temp_c.is_none() {
+                    // the hint held only the screen and the lock, just replaced: its age is not this read's
+                    oldest = 0.0;
+                }
                 h.foreground_package = f.package.clone();
                 h.foreground_title = f.title.clone();
                 oldest = f64::max(oldest, age(*at));
