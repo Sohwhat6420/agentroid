@@ -144,7 +144,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: "scroll",
-    description: "Scroll the screen one page.",
+    description: "Scroll about half a screen.",
     input: act({ direction: { enum: ["up", "down", "left", "right"] } }, ["direction"]),
     data: TEXT,
     read: false, minimal: false, route: "device_call", daemon: "served",
@@ -165,7 +165,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: "unlock",
-    description: "Wake and unlock the phone.",
+    description: "Wake the phone and swipe up (no PIN).",
     input: act({}, [], false),
     data: TEXT,
     read: false, minimal: false, route: "device_call", daemon: "served",
@@ -228,7 +228,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: "pull_new",
-    description: "Fetch a new file from the phone into the daemon's inbox once its size is stable across two polls.",
+    description: "Fetch a folder's newest file into the daemon's inbox once its size is stable.",
     input: obj({ device: DEVICE, dir: S, retry: RETRY }, ["dir"]),
     data: { type: "object", required: ["text", "path", "size", "sha256"], properties: { text: S, path: S, size: I0, sha256: { type: "string", pattern: "^[0-9a-f]{64}$" } } },
     read: false, minimal: false, route: "device_call", daemon: "served",

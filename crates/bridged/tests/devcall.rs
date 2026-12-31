@@ -1395,7 +1395,7 @@ fn an_input_reply_says_sent_and_names_what_took_the_front() {
         let mut c = Client::leased(&h, POCO).await;
         let same = front("Window{1 u0 com.one/.Main}", false);
         for (t, r) in inputs(&mut c, &h, &same).await {
-            assert!(t.ends_with("; result not checked"), "{t}");
+            assert!(t.ends_with("; not checked"), "{t}");
             assert_eq!(health_of(&r)["foreground"]["package"], "com.one", "{r}");
         }
         for (after, want) in [
@@ -1418,13 +1418,13 @@ fn an_input_reply_says_sent_and_names_what_took_the_front() {
             (front("null", false), "no window has the focus"),
         ] {
             for (t, r) in inputs(&mut c, &h, &after).await {
-                assert!(t.ends_with(&format!("; result not checked; {want}")), "{t}");
+                assert!(t.ends_with(&format!("; not checked; {want}")), "{t}");
                 // the header never shows the app that was there before
                 assert_ne!(health_of(&r)["foreground"]["package"], "com.one", "{r}");
             }
         }
         for (t, r) in inputs(&mut c, &h, "").await {
-            assert!(t.ends_with("; result not checked, screen not read"), "{t}");
+            assert!(t.ends_with("; not checked, screen not read"), "{t}");
             assert!(health_of(&r).get("foreground").is_none(), "{r}");
         }
     });

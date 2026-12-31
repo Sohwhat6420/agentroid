@@ -637,6 +637,7 @@ impl<T: Transport, C: Clock> Core<T, C> {
         let st = self.st(&d.serial);
         st.dirty = true;
         st.front = None;
+        st.screen = None;
         Ok(())
     }
 
@@ -809,6 +810,7 @@ impl<T: Transport, C: Clock> Core<T, C> {
         let st = self.st(&d.serial);
         st.dirty = true;
         st.front = None;
+        st.screen = None;
         Ok(())
     }
 
@@ -1094,7 +1096,11 @@ impl<T: Transport, C: Clock> Core<T, C> {
         match self.transport.screen_state(serial) {
             Ok(s) => {
                 let now = self.clock.now_ms();
-                self.st(serial).screen = Some((s.clone(), now));
+                let st = self.st(serial);
+                st.screen = Some((s.clone(), now));
+                if let Some((f, _)) = st.front.as_mut() {
+                    f.awake = Some(s == "Awake"); // the newer read wins
+                }
                 if s == "Awake" {
                     String::new()
                 } else {
@@ -1447,6 +1453,12 @@ impl<T: Transport, C: Clock> Core<T, C> {
         index: Option<usize>,
         submit: bool,
     ) -> Result<Outcome, CoreError> {
+        // every line is checked before the first one is sent: a refusal must not leave half the text behind
+        if text.split('\n').any(shell::needs_unicode_route) {
+            if let Err(why) = self.transport.helper_status(serial) {
+                return Err(CoreError::Invalid(format!("Nothing was sent: non-ASCII text needs the Artemis helper on the phone ({why}); adb `input text` only types ASCII. Type the ASCII parts, or install the helper.")));
+            }
+        }
         if let Some(i) = index {
             let (x, y, display, ..) = self.locate(serial, &Target::Index(i))?;
             self.send(serial, &Input::Tap { x, y, display })?;
@@ -1461,9 +1473,6 @@ impl<T: Transport, C: Clock> Core<T, C> {
                 continue;
             }
             let route = if shell::needs_unicode_route(chunk) {
-                if let Err(why) = self.transport.helper_status(serial) {
-                    return Err(CoreError::Invalid(format!("Non-ASCII text needs the Artemis helper on the phone ({why}); adb `input text` only types ASCII. Type the ASCII parts, or install the helper.")));
-                }
                 self.send(serial, &Input::UnicodeText(chunk.to_string()))?;
                 "helper set_text"
             } else {

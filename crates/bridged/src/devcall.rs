@@ -548,6 +548,10 @@ impl Daemon {
                     }
                     f.rpc.data = Some(Value::Object(data));
                     if attempts > 1 {
+                        f.rpc.message = f.rpc.message.replace(
+                            "nothing was done",
+                            "this attempt sent nothing, an earlier one did",
+                        );
                         f.rpc.message =
                             format!("{} (gave up after {attempts} attempts)", f.rpc.message);
                     }
@@ -732,28 +736,22 @@ impl Daemon {
     /// The end of the reply of a call that only sent input: that its result was not checked (unless
     /// `verified`), and what is in front when that is not the app that was (`was`), or is not known.
     fn after_input(&self, dev: &DeviceInfo, was: Option<String>, verified: bool) -> String {
-        if verified {
-            // verify has just read the tree: no second read
-            let now = self.backend().health(dev).foreground_package;
-            return match now {
-                Some(p) if was.as_ref() != Some(&p) => format!("; {p} is in front"),
-                _ => String::new(),
-            };
-        }
+        let lead = if verified { "" } else { "; not checked" };
         let Some(f) = self.backend().front(dev) else {
-            return "; result not checked, screen not read".into();
+            return format!("{lead}, screen not read");
         };
         let as_before = f.package.is_some()
-            && f.package == was
+            && (f.package == was || (verified && was.is_none()))
             && f.locked != Some(true)
-            && f.awake != Some(false);
+            && f.awake != Some(false)
+            && !f.permission_box();
         if as_before {
-            return "; result not checked".into();
+            return lead.into();
         }
         let what = f
             .describe()
             .unwrap_or_else(|| "no window has the focus".into());
-        format!("; result not checked; {what}")
+        format!("{lead}; {what}")
     }
 
     /// The structural fingerprint of the tree the latest read stored (`None` when there is none).
@@ -1001,7 +999,17 @@ impl Daemon {
         )?;
         // the read-back: a fresh tree, the same element
         let read = match &sel {
-            Some(s) => self.find(dev, key, s)?.3,
+            Some(s) => {
+                self.find(dev, key, s)
+                    .map_err(|mut f| {
+                        let why = f.rpc.message.replace(", nothing was touched", "");
+                        f.rpc.message = format!(
+                            "the text was sent, but the field could not be read back: {why}"
+                        );
+                        f
+                    })?
+                    .3
+            }
             None => {
                 self.core(
                     key,
