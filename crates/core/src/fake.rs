@@ -121,6 +121,11 @@ pub struct FakeDevice {
     pub hint: HealthHint,
     /// How many times `health_hint` was asked (it sends nothing: `calls` does not grow).
     pub hint_reads: u32,
+    /// The component in front, as `dumpsys window` would name it. A launch moves it.
+    pub front: String,
+    pub locked: bool,
+    /// Answers of the next front reads, oldest first; when it is empty the state above answers.
+    pub front_script: std::collections::VecDeque<String>,
 }
 
 impl Default for FakeDevice {
@@ -140,6 +145,9 @@ impl Default for FakeDevice {
             acted: vec![],
             hint: HealthHint::default(),
             hint_reads: 0,
+            front: "com.android.settings/.Settings".into(),
+            locked: false,
+            front_script: Default::default(),
         }
     }
 }
@@ -292,6 +300,21 @@ impl Transport for FakeDevice {
 
     fn shell(&mut self, _serial: &str, line: &str) -> Result<String, TransportError> {
         self.calls.push("shell");
+        if line == crate::front::FRONT_LINE {
+            // a read: it is not in `acted`
+            return Ok(self.front_script.pop_front().unwrap_or_else(|| {
+                format!(
+                    "mCurrentFocus=Window{{1a2b u0 {}}}\nmAwake={}\nisKeyguardShowing={}\n",
+                    if self.locked {
+                        "NotificationShade"
+                    } else {
+                        &self.front
+                    },
+                    !self.asleep,
+                    self.locked
+                )
+            }));
+        }
         self.acted.push(line.to_string());
         if line.starts_with("echo before:") {
             return Ok(format!("before:mWakefulness={}\nafter:mWakefulness=Awake isKeyguardShowing=false\ndisabled:false\n", if self.asleep { "Dozing" } else { "Awake" }));
@@ -304,6 +327,9 @@ impl Transport for FakeDevice {
                 );
             }
             self.focused = false;
+            if comp.contains('/') {
+                self.front = comp.to_string();
+            }
             return Ok(format!(
                 "Starting: Intent {{ {rest} }}\nStatus: ok\nActivity: {comp}\n"
             ));
@@ -311,7 +337,9 @@ impl Transport for FakeDevice {
         if let Some(key) = line.strip_prefix("getprop ") {
             return Ok(format!("value-of-{key}\n"));
         }
-        if line.starts_with("monkey ") {
+        if let Some(rest) = line.strip_prefix("monkey -p '") {
+            let pkg = rest.split('\'').next().unwrap_or("?");
+            self.front = format!("{pkg}/.Main");
             return Ok("Events injected: 1\n".into());
         }
         Ok(String::new())

@@ -9,6 +9,7 @@ use crate::approval::{Approver, Outcome as Approval};
 use crate::audit::{AuditLog, Entry};
 use crate::fileguard::{self, FileOp};
 use crate::frame::{Frame, FrameError, Shot};
+use crate::front::{split_component, Front, FRONT_LINE};
 use crate::gate::{self, Call, DeviceMode, Refusal, Subject, Target};
 use crate::require::{read_require, RequireOpts, Required};
 use crate::screenguard::{self, Decision, Screen, Touch};
@@ -275,7 +276,13 @@ struct DeviceState {
     snaps: crate::refs::Snapshots,
     /// An acting call went through since `tree` was read, so the screen guard must read it again.
     dirty: bool,
+    /// The last [`Front`] read and the clock then; dropped when an acting call goes through.
+    front: Option<(Front, u64)>,
 }
+
+/// How long a launch waits for its app to be in front, and the pause between two reads.
+pub const LAUNCH_MS: u64 = 5000;
+const LAUNCH_POLL_MS: u64 = 200;
 
 /// The screen guard's settings (D3). On by default; there is no switch an agent can reach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -627,7 +634,9 @@ impl<T: Transport, C: Clock> Core<T, C> {
                 .into());
             }
         }
-        self.st(&d.serial).dirty = true;
+        let st = self.st(&d.serial);
+        st.dirty = true;
+        st.front = None;
         Ok(())
     }
 
@@ -797,7 +806,9 @@ impl<T: Transport, C: Clock> Core<T, C> {
                 .into());
             }
         }
-        self.st(&d.serial).dirty = true;
+        let st = self.st(&d.serial);
+        st.dirty = true;
+        st.front = None;
         Ok(())
     }
 
@@ -811,7 +822,12 @@ impl<T: Transport, C: Clock> Core<T, C> {
                     0.0
                 };
                 self.clock.sleep_ms((s * 1000.0) as u64);
-                return Ok(Outcome::text(format!("waited {s} s")));
+                let cut = if *seconds > s {
+                    " (the most one call waits)"
+                } else {
+                    ""
+                };
+                return Ok(Outcome::text(format!("waited {s} s{cut}")));
             }
             _ => {}
         }
@@ -872,7 +888,7 @@ impl<T: Transport, C: Clock> Core<T, C> {
                 self.screen_gate(&p, call, Some(Touch::At(x, y)))?;
                 self.send(&s, &Input::Tap { x, y, display })?;
                 Ok(Outcome {
-                    text: format!("tapped device ({x},{y}) from {how}"),
+                    text: format!("tap sent to ({x},{y}), {how}"),
                     resolution: res,
                     ..Default::default()
                 })
@@ -890,7 +906,7 @@ impl<T: Transport, C: Clock> Core<T, C> {
                     },
                 )?;
                 Ok(Outcome {
-                    text: format!("long-pressed device ({x},{y}) for {ms} ms from {how}"),
+                    text: format!("{ms} ms press sent to ({x},{y}), {how}"),
                     resolution: res,
                     ..Default::default()
                 })
@@ -925,7 +941,7 @@ impl<T: Transport, C: Clock> Core<T, C> {
                     format!("; {}", notes.join("; "))
                 };
                 Ok(Outcome::text(format!(
-                    "swiped device ({},{}) -> ({},{}) from {}{tail}",
+                    "swipe sent ({},{}) -> ({},{}), {}{tail}",
                     a.x,
                     a.y,
                     b.x,
@@ -949,7 +965,7 @@ impl<T: Transport, C: Clock> Core<T, C> {
                         display: 0,
                     },
                 )?;
-                Ok(Outcome::text(format!("scrolled {direction}")))
+                Ok(Outcome::text(format!("scroll {direction} sent")))
             }
             Call::TypeText {
                 text,
@@ -972,7 +988,7 @@ impl<T: Transport, C: Clock> Core<T, C> {
                 let touch = (!screenguard::escape_key(name)).then_some(Touch::Key);
                 self.screen_gate(&p, call, touch)?;
                 self.send(&s, &Input::Key(code.clone()))?;
-                Ok(Outcome::text(format!("pressed {code}")))
+                Ok(Outcome::text(format!("{code} sent")))
             }
             Call::Unlock => {
                 self.screen_gate(&p, call, None)?;
@@ -992,13 +1008,21 @@ impl<T: Transport, C: Clock> Core<T, C> {
                     },
                     None,
                 )?;
-                self.launch_package(&s, &pkg)
+                self.launch_package(&s, &pkg)?;
+                let seen = self.launched(&p, Some(&pkg), None);
+                Ok(Outcome::text(format!("launch sent; {seen}")))
             }
             Call::OpenUrl { uri, package } => {
                 shell::check_uri(uri).map_err(CoreError::Invalid)?;
                 self.screen_gate(&p, call, None)?;
-                let r = self.am_start(&s, &shell::open_url_args(uri, package.as_deref()))?;
-                Ok(Outcome::text(format!("opened {uri}: {r}")))
+                let am = self.am_start(&s, &shell::open_url_args(uri, package.as_deref()))?;
+                let handler = am.activity.as_deref().and_then(split_component);
+                let want = package.clone().or(handler.map(|(p, _)| p));
+                let seen = self.launched(&p, want.as_deref(), None);
+                Ok(Outcome::text(format!(
+                    "link sent, page not checked; {seen}{}",
+                    am.note()
+                )))
             }
             Call::StartActivity {
                 component,
@@ -1009,8 +1033,13 @@ impl<T: Transport, C: Clock> Core<T, C> {
                     shell::start_activity_args(component, action.as_deref(), data.as_deref())
                         .map_err(CoreError::Invalid)?;
                 self.screen_gate(&p, call, None)?;
-                let r = self.am_start(&s, &args)?;
-                Ok(Outcome::text(format!("started {component}: {r}")))
+                let am = self.am_start(&s, &args)?;
+                let want = split_component(component);
+                let (pkg, class) = want
+                    .as_ref()
+                    .map_or((None, None), |(p, a)| (Some(p.as_str()), Some(a.as_str())));
+                let seen = self.launched(&p, pkg, class);
+                Ok(Outcome::text(format!("start sent; {seen}{}", am.note())))
             }
         }
     }
@@ -1083,7 +1112,9 @@ impl<T: Transport, C: Clock> Core<T, C> {
     }
 
     /// The health the call path has already seen for a phone: the transport's hint (no command; skipped
-    /// for the protected phone) filled in with the screen state and foreground package of the last `look`/`ui_tree`.
+    /// for the protected phone) filled in with the last [`front`](Self::front) read, or the screen state and
+    /// foreground package of the last `look`/`ui_tree`. A foreground read BEFORE an acting call is left out:
+    /// that call may have changed it.
     /// `age_s` is the oldest field given. Sends nothing to the phone.
     pub fn health_of(&mut self, d: &DeviceInfo) -> HealthHint {
         let s24 = gate::is_s24(&d.serial) || gate::is_s24(&d.hw_serial);
@@ -1096,13 +1127,25 @@ impl<T: Transport, C: Clock> Core<T, C> {
         let age = |at: u64| now.saturating_sub(at) as f64 / 1000.0;
         let mut oldest = if h.is_empty() { 0.0 } else { h.age_s };
         if let Some(st) = self.state.get(&d.serial) {
+            // the newer of the two reads of the screen speaks
+            if let Some((f, at)) = st.front.as_ref().filter(|(_, at)| *at >= st.tree_at) {
+                if let Some(a) = f.awake {
+                    h.screen = Some(if a { "on" } else { "off" }.to_string());
+                }
+                if let Some(l) = f.locked {
+                    h.lock = Some(if l { "locked" } else { "unlocked" }.to_string());
+                }
+                h.foreground_package = f.package.clone();
+                h.foreground_title = f.title.clone();
+                oldest = f64::max(oldest, age(*at));
+            }
             if h.screen.is_none() {
                 if let Some((s, at)) = &st.screen {
                     h.screen = Some(if s == "Awake" { "on" } else { "off" }.to_string());
                     oldest = f64::max(oldest, age(*at));
                 }
             }
-            if h.foreground_package.is_none() {
+            if h.foreground_package.is_none() && h.foreground_title.is_none() && !st.dirty {
                 if let Some((xml, io)) = &st.tree {
                     if let Ok(t) = parse(xml, *io) {
                         // the first node with a package that is not the status bar or the navigation bar
@@ -1319,10 +1362,16 @@ impl<T: Transport, C: Clock> Core<T, C> {
                 };
                 let (cx, cy) = e.centre();
                 let label: String = e.label().chars().take(40).collect();
-                let how = if label.is_empty() {
-                    format!("[{i}] {}", e.class)
+                // the label is only what the last tree showed there
+                let old = if self.st(serial).dirty {
+                    " in a tree read before the last action"
                 } else {
-                    format!("[{i}] {label:?}")
+                    ""
+                };
+                let how = if label.is_empty() {
+                    format!("[{i}] {}{old}", e.class)
+                } else {
+                    format!("[{i}] {label:?}{old}")
                 };
                 Ok((cx, cy, 0, how, None))
             }
@@ -1430,9 +1479,9 @@ impl<T: Transport, C: Clock> Core<T, C> {
             routes.join(", ")
         };
         Ok(Outcome::text(format!(
-            "typed {} characters via {via}{}",
+            "{} characters{} sent via {via}",
             text.chars().count(),
-            if submit { " and pressed Enter" } else { "" }
+            if submit { " and Enter" } else { "" }
         )))
     }
 
@@ -1484,7 +1533,57 @@ impl<T: Transport, C: Clock> Core<T, C> {
         Ok((*first).clone())
     }
 
-    fn launch_package(&mut self, serial: &str, pkg: &str) -> Result<Outcome, CoreError> {
+    /// Read what is in front (one shell line, no tree) and keep it for [`health_of`](Self::health_of).
+    /// `None` when the phone did not say; the protected phone is never asked.
+    pub fn front(&mut self, d: &DeviceInfo) -> Option<Front> {
+        if gate::is_s24(&d.serial) || gate::is_s24(&d.hw_serial) {
+            return None;
+        }
+        let out = self.transport.shell(&d.serial, FRONT_LINE).ok();
+        let f = out.as_deref().and_then(Front::parse);
+        let now = self.clock.now_ms();
+        self.st(&d.serial).front = f.clone().map(|f| (f, now));
+        f
+    }
+
+    /// After a launch was sent: wait (up to [`LAUNCH_MS`]) for `pkg` to be in front on two reads running, and
+    /// say what was in front at the last read. A lock screen, a dark screen or a permission box ends the
+    /// wait early, once two reads agree on it. `class` is the activity asked for, named when another one shows.
+    fn launched(&mut self, d: &DeviceInfo, pkg: Option<&str>, class: Option<&str>) -> String {
+        let t0 = self.clock.now_ms();
+        let mut last: Option<Front> = None;
+        loop {
+            let f = self.front(d);
+            let settled = f.as_ref().is_some_and(|f| {
+                let there = f.package.is_some() && (pkg.is_none() || f.package.as_deref() == pkg);
+                let held_up =
+                    f.locked == Some(true) || f.awake == Some(false) || f.permission_box();
+                there || held_up
+            });
+            let same = settled && f == last;
+            last = f;
+            let waited = self.clock.now_ms().saturating_sub(t0);
+            if same || waited >= LAUNCH_MS {
+                break;
+            }
+            self.clock.sleep_ms(LAUNCH_POLL_MS);
+        }
+        let Some(f) = last else {
+            return "the screen could not be read, so what opened is not known".into();
+        };
+        let what = f
+            .describe()
+            .unwrap_or_else(|| "no window has the focus yet".into());
+        match (pkg, class, &f.activity) {
+            (Some(p), _, _) if f.package.as_deref() != Some(p) => format!("NOT {p}: {what}"),
+            (Some(p), Some(c), Some(a)) if c != a => {
+                format!("{what}, on {}", a.strip_prefix(p).unwrap_or(a))
+            }
+            _ => what,
+        }
+    }
+
+    fn launch_package(&mut self, serial: &str, pkg: &str) -> Result<(), CoreError> {
         let out = self.transport.shell(
             serial,
             &format!(
@@ -1497,10 +1596,10 @@ impl<T: Transport, C: Clock> Core<T, C> {
                 "{pkg} has no launcher activity."
             )));
         }
-        Ok(Outcome::text(format!("opened {pkg}")))
+        Ok(())
     }
 
-    fn am_start(&mut self, serial: &str, args: &[String]) -> Result<String, CoreError> {
+    fn am_start(&mut self, serial: &str, args: &[String]) -> Result<shell::AmStart, CoreError> {
         let out = self.transport.shell(serial, &shell::am_start_line(args))?;
         shell::parse_am_start(&out).map_err(CoreError::Invalid)
     }
@@ -1727,7 +1826,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(o.text.lines().next().unwrap(), "tapped device (610,880) from matched by desc=\"Wi-Fi\": unique, [2] \"Wi-Fi\"; earlier keys with no match: id=\"nope\"");
+        assert_eq!(o.text.lines().next().unwrap(), "tap sent to (610,880), matched by desc=\"Wi-Fi\": unique, [2] \"Wi-Fi\"; earlier keys with no match: id=\"nope\"");
         let r = o.resolution.unwrap();
         assert_eq!(r.matched_by, crate::selector::Kind::Desc);
         assert_eq!(c.transport.acted.len(), 1);
@@ -1755,7 +1854,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(o.text.contains("tapped device (1219,2711)"), "{}", o.text);
+        assert!(o.text.contains("tap sent to (1219,2711)"), "{}", o.text);
     }
 
     /// Three rows of a list at `top` pixels, each a clickable row holding a title and a "Star" button.
@@ -1807,7 +1906,7 @@ mod tests {
             .unwrap();
         assert!(o.text.contains("matched by ref="), "{}", o.text);
         // Star of "Item 2" is at x 750, y -150 + 50: the row that was second is now first and above where it was
-        assert!(o.text.contains("tapped device (750,"), "{}", o.text);
+        assert!(o.text.contains("tap sent to (750,"), "{}", o.text);
         let acted = c.transport.acted.last().unwrap().clone();
         assert!(acted.contains("750"), "{acted}");
         // a ref that is not on screen touches nothing
@@ -2014,7 +2113,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            o.text.contains("tapped device (915,2711)")
+            o.text.contains("tap sent to (915,2711)")
                 && o.text.contains("CLAMPED")
                 && o.text.contains("image px"),
             "{}",
@@ -2046,7 +2145,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             o.text,
-            "typed 8 characters via helper set_text, input text and pressed Enter"
+            "8 characters and Enter sent via helper set_text, input text"
         );
         c.transport.helper_installed = false;
         let e = c
@@ -2074,7 +2173,7 @@ mod tests {
             )
             .unwrap()
             .text,
-            "opened com.android.vending"
+            "launch sent; com.android.vending is in front"
         );
         let e = c
             .call(
@@ -2096,4 +2195,162 @@ mod tests {
     }
 
     const S24: &str = agentroid_adb_link::guard::S24_SERIAL;
+
+    const PERM: &str = "com.google.android.permissioncontroller/com.android.permissioncontroller.permission.ui.GrantPermissionsActivity";
+
+    fn front(window: &str) -> String {
+        format!("mCurrentFocus={window}\nmAwake=true\nisKeyguardShowing=false\n")
+    }
+    fn win(title: &str) -> String {
+        front(&format!("Window{{1 u0 {title}}}"))
+    }
+    /// The three launch tools, asked for Settings, over the same answers of the phone.
+    fn launches(set: impl Fn(&mut FakeDevice)) -> Vec<(String, u64)> {
+        [
+            Call::OpenApp {
+                package: "com.android.settings".into(),
+            },
+            Call::OpenUrl {
+                uri: "https://example.org".into(),
+                package: Some("com.android.settings".into()),
+            },
+            Call::StartActivity {
+                component: "com.android.settings/.Settings".into(),
+                action: None,
+                data: None,
+            },
+        ]
+        .iter()
+        .map(|call| {
+            let mut c = core();
+            set(&mut c.transport);
+            let t0 = c.clock().now_ms();
+            let text = c.call(None, call).unwrap().text;
+            (text, c.clock().now_ms() - t0)
+        })
+        .collect()
+    }
+
+    #[test]
+    fn a_launch_with_another_app_in_front_names_it() {
+        for (t, ms) in launches(|d| d.front_script = vec![win("com.bank/.Main"); 99].into()) {
+            assert!(
+                t.contains("NOT com.android.settings: com.bank is in front"),
+                "{t}"
+            );
+            assert!((LAUNCH_MS..LAUNCH_MS + 500).contains(&ms), "{ms}");
+        }
+    }
+
+    #[test]
+    fn a_launch_behind_a_permission_box_says_so_early() {
+        // the app shows for one read, then its permission box takes over
+        for (t, ms) in launches(|d| {
+            let mut v = vec![win("com.android.settings/.Settings")];
+            v.extend(vec![win(PERM); 9]);
+            d.front_script = v.into();
+        }) {
+            assert!(t.contains("NOT com.android.settings: a permission box (com.google.android.permissioncontroller) is in front"), "{t}");
+            assert!(ms < 1000, "{ms}");
+        }
+    }
+
+    #[test]
+    fn a_launch_on_a_locked_or_dark_phone_says_so() {
+        for (t, ms) in launches(|d| d.locked = true) {
+            assert!(
+                t.contains("NOT com.android.settings: the lock screen is in front"),
+                "{t}"
+            );
+            assert!(ms < 1000, "{ms}");
+        }
+        for (t, _) in launches(|d| d.asleep = true) {
+            assert!(t.contains("the screen is off"), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_slow_start_is_waited_for_and_one_that_never_shows_is_not_called_open() {
+        for (t, ms) in launches(|d| {
+            let mut v = vec![win("com.home/.Launcher"), front("null"), front("null")];
+            v.extend(vec![win("com.android.settings/.Settings"); 9]);
+            d.front_script = v.into();
+        }) {
+            assert!(t.contains("; com.android.settings is in front"), "{t}");
+            assert!(!t.contains("NOT"), "{t}");
+            assert_eq!(ms, 800);
+        }
+        for (t, _) in launches(|d| d.front_script = vec![front("null"); 99].into()) {
+            assert!(
+                t.contains("NOT com.android.settings: no window has the focus yet"),
+                "{t}"
+            );
+        }
+        for (t, _) in launches(|d| d.front_script = vec![String::new(); 99].into()) {
+            assert!(t.contains("the screen could not be read"), "{t}");
+        }
+    }
+
+    #[test]
+    fn start_activity_names_another_activity_of_the_same_app() {
+        let t = &launches(|d| {
+            d.front_script = vec![win("com.android.settings/.SubSettings"); 9].into()
+        })[2]
+            .0;
+        assert_eq!(
+            t,
+            "start sent; com.android.settings is in front, on .SubSettings"
+        );
+    }
+
+    #[test]
+    fn the_health_foreground_is_never_one_read_before_the_last_action() {
+        let mut c = core();
+        let d = c.transport.devices().unwrap()[0].clone();
+        c.transport.xml_override = Some("<hierarchy rotation=\"0\"><node class=\"android.widget.TextView\" text=\"Hi\" package=\"com.one\" clickable=\"true\" bounds=\"[0,0][500,500]\"/></hierarchy>".into());
+        c.call(
+            None,
+            &Call::UiTree {
+                interactive_only: false,
+                require: vec![],
+                timeout_ms: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            c.health_of(&d).foreground_package.as_deref(),
+            Some("com.one")
+        );
+        let tap = Call::Tap {
+            target: Target::Index(0),
+        };
+        c.call(None, &tap).unwrap();
+        assert_eq!(c.health_of(&d).foreground_package, None);
+        // a second tap by the same old tree says the label is old
+        let t = c.call(None, &tap).unwrap().text;
+        assert!(
+            t.ends_with("[0] \"Hi\" in a tree read before the last action"),
+            "{t}"
+        );
+        c.transport.front = "com.two/.Main".into();
+        c.front(&d).unwrap();
+        let h = c.health_of(&d);
+        assert_eq!(h.foreground_package.as_deref(), Some("com.two"));
+        assert_eq!(h.lock.as_deref(), Some("unlocked"));
+    }
+
+    #[test]
+    fn the_protected_phone_is_never_asked_what_is_in_front() {
+        let mut c = core();
+        let d = c.transport.devices().unwrap()[1].clone();
+        assert_eq!(c.front(&d), None);
+        assert!(!c.transport.touched());
+    }
+
+    #[test]
+    fn a_wait_cut_short_says_so() {
+        let mut w = |seconds| core().call(None, &Call::Wait { seconds }).unwrap().text;
+        assert_eq!(w(2.0), "waited 2 s");
+        assert_eq!(w(60.0), "waited 10 s (the most one call waits)");
+    }
 }

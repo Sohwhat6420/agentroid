@@ -660,6 +660,8 @@ impl Daemon {
             } else {
                 None
             };
+        // for a call that only sends input: the app in front before it, as far as it was known
+        let mut front_before: Option<Option<String>> = None;
         let mut done = match tool {
             Tool::SetValue { element, index, value } => self.set_value(dev, key, element.as_ref(), *index, value)?,
             Tool::PixelProbe { x, y, space } => self.pixel_probe(dev, key, *x, *y, space.as_deref())?,
@@ -683,6 +685,18 @@ impl Daemon {
                     }
                     other => to_core_call(other, require)?,
                 };
+                let acts = matches!(
+                    other,
+                    Tool::Tap { .. }
+                        | Tool::LongPress { .. }
+                        | Tool::Swipe { .. }
+                        | Tool::Scroll { .. }
+                        | Tool::TypeText { .. }
+                        | Tool::Key { .. }
+                );
+                if acts {
+                    front_before = Some(self.backend().health(dev).foreground_package);
+                }
                 let o = self.core(key, &call)?;
                 let mut done = Done { tool: name.to_string(), text: o.text, image_bytes: o.image.map(|i| i.len()), ..Done::default() };
                 if let Tool::Look { since: Some(since), .. } | Tool::UiTree { since: Some(since), .. } = other {
@@ -708,7 +722,38 @@ impl Daemon {
                 done.text.push_str(" (still there 150 and 600 ms later)");
             }
         }
+        if let Some(was) = front_before {
+            let note = self.after_input(dev, was, verify.is_some());
+            done.text.push_str(&note);
+        }
         Ok(done)
+    }
+
+    /// The end of the reply of a call that only sent input: that its result was not checked (unless
+    /// `verified`), and what is in front when that is not the app that was (`was`), or is not known.
+    fn after_input(&self, dev: &DeviceInfo, was: Option<String>, verified: bool) -> String {
+        if verified {
+            // verify has just read the tree: no second read
+            let now = self.backend().health(dev).foreground_package;
+            return match now {
+                Some(p) if was.as_ref() != Some(&p) => format!("; {p} is in front"),
+                _ => String::new(),
+            };
+        }
+        let Some(f) = self.backend().front(dev) else {
+            return "; result not checked, screen not read".into();
+        };
+        let as_before = f.package.is_some()
+            && f.package == was
+            && f.locked != Some(true)
+            && f.awake != Some(false);
+        if as_before {
+            return "; result not checked".into();
+        }
+        let what = f
+            .describe()
+            .unwrap_or_else(|| "no window has the focus".into());
+        format!("; result not checked; {what}")
     }
 
     /// The structural fingerprint of the tree the latest read stored (`None` when there is none).
@@ -987,7 +1032,7 @@ impl Daemon {
         }
         Ok(Done {
             tool: "set_value".into(),
-            text: format!("set [{idx}] to {want:?}; read back {read:?}"),
+            text: format!("set [{idx}]; it reads {read:?}"),
             value: Some(json!(read)),
             ..Done::default()
         })

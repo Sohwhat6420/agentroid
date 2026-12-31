@@ -3,6 +3,7 @@
 //! real one; a wrapper backend adds failure injection and the phone-half hooks (pixel, crop/OCR).
 
 use agentroid_core::fake::{FakeClock, FakeDevice};
+use agentroid_core::front::Front;
 use agentroid_core::gate::{Call, DeviceMode};
 use agentroid_core::transport::{
     Backend, Core, CoreError, DeviceInfo, HealthHint, Input, Outcome, Screenshot, Transport,
@@ -121,6 +122,9 @@ impl DeviceBackend for Wrapped {
     }
     fn health(&mut self, d: &DeviceInfo) -> HealthHint {
         self.inner.health(d)
+    }
+    fn front(&mut self, d: &DeviceInfo) -> Option<Front> {
+        self.inner.front(d)
     }
     fn latest_tree(&mut self, d: &DeviceInfo) -> Option<(String, bool)> {
         self.inner.latest_tree(d)

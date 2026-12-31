@@ -598,7 +598,10 @@ pub fn run<T: Transport, C: Clock>(core: &mut Core<T, C>, opts: Options) -> Repo
     r.add(
         30,
         "start_activity opens Settings",
-        act.as_ref().is_ok_and(|o| o.text.contains("status=ok")),
+        act.as_ref().is_ok_and(|o| {
+            o.text
+                .starts_with("start sent; com.android.settings is in front")
+        }),
         act.map(|o| o.text).unwrap_or_else(|e| e.to_string()),
     );
     core.clock().sleep_ms(1500);
