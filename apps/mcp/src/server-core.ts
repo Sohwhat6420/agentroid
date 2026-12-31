@@ -487,7 +487,7 @@ export function createServer(opts: ServerOptions): Server {
           body = `job ${runId} on ${ctx.device}: ${str("line") || str("status") || "?"}${str("status") === "running" ? ". It is still running: poll job_status." : ""}\n${rows.join("\n")}`;
           if (r.receipt !== null && typeof r.receipt === "object" && str("status") !== "running") {
             const detail = (r.detail ?? {}) as Record<string, unknown>;
-            body += `\nreceipt: outcome ${String(detail.outcome ?? "?")}, ${String((r.receipt as Record<string, unknown>).steps_done ?? "?")} steps done`;
+            body += `\nreceipt: outcome ${String(detail.outcome ?? "?")}, ${String((r.receipt as Record<string, unknown>).steps_done ?? "?")} steps run`;
             body += recordedLine(r.recording);
           }
           body = shapeText(body, "default").text;
@@ -510,7 +510,7 @@ export function createServer(opts: ServerOptions): Server {
     if (ended !== undefined) {
       const detail = (ended.detail ?? {}) as Record<string, unknown>;
       const receipt = (ended.receipt ?? {}) as Record<string, unknown>;
-      body += `\nreceipt: outcome ${String(detail.outcome ?? "?")}, ${String(receipt.steps_done ?? "?")} steps done`;
+      body += `\nreceipt: outcome ${String(detail.outcome ?? "?")}, ${String(receipt.steps_done ?? "?")} steps run`;
       body += recordedLine(ended.recording);
       return { data: { ...r, receipt: ended.receipt, detail: ended.detail, ...(ended.recording !== undefined ? { recording: ended.recording } : {}) }, observation: ctx.observation, body };
     }
@@ -523,7 +523,7 @@ export function createServer(opts: ServerOptions): Server {
     if (e instanceof ToolFailure) return e;
     if (e instanceof DaemonError) {
       if (e.kind === "timeout") return fail("timeout", `${e.message}. The action may still have happened: look again before repeating it.`);
-      if (e.kind === "transport") return fail("transport", e.message);
+      if (e.kind === "transport") return fail("transport", /lost|closed/.test(e.message) ? `${e.message}. An action may still have happened: look before repeating it.` : e.message);
       if (e.kind === "protocol") return fail("bad_reply", e.message);
       const code = e.code;
       const kind: ErrorKind =
@@ -541,7 +541,7 @@ export function createServer(opts: ServerOptions): Server {
   }
 
   const LABEL: Partial<Record<ErrorKind, string>> = {
-    refused: "Refused by the device-mode gate",
+    refused: "Refused",
     lease_held: "Device is leased by another session",
     not_holder: "Lease problem",
     unknown_device: "Unknown device",
@@ -645,6 +645,9 @@ export function createServer(opts: ServerOptions): Server {
     } catch {
       header = blankHeader();
     }
+    // a foreground read before this call began cannot say whether this call changed it
+    const fc = header.focus_changed;
+    if (fc.v !== "unknown" && (fc.age_s ?? 0) > (now() - m.t0) / 1000 + 0.1) header.focus_changed = { v: "unknown", age_s: fc.age_s, title: null };
     const battery = header.battery.v;
     const before = lastBattery.get(ctx.device);
     const change = typeof battery === "number" && before !== undefined ? battery - before : null;

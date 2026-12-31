@@ -29,7 +29,7 @@
 use crate::jobcare::{CareConfig, JobCare};
 use crate::proto::*;
 use crate::runner::dryrun::{dry_run, SavedTree, Verdict2};
-use crate::runner::engine::{self, Hooks, Resume, RunOpts, RunReport, Stop};
+use crate::runner::engine::{self, Hooks, Resume, RunOpts, RunReport, Stop, UNCHECKED};
 use crate::runner::flight::{prune_runs_capped, FlightRecorder, FRAMES, MAX_RUNS, RETENTION_MS};
 use crate::runner::flow::{load_value, parse_yaml_value, Flow, Risk};
 use crate::runner::journal::{
@@ -423,7 +423,17 @@ fn is_package_name(s: &str) -> bool {
     segments >= 2
 }
 
-/// One row per top-level step of the job's flow: `done` for a step that has a completion event in
+/// How many steps sent input to the phone without a post-condition to check it by.
+fn unchecked_steps(job: &Job) -> usize {
+    read_progress(&job.dir)
+        .iter()
+        .filter(|e| e.kind == EventKind::Step)
+        .filter(|e| e.msg.as_deref().is_some_and(|m| m.ends_with(UNCHECKED)))
+        .count()
+}
+
+/// One row per top-level step of the job's flow: `sent` for a step that sent input and checked nothing
+/// afterwards, `done` for any other step that has a completion event in
 /// `progress.ndjson` (reads such as `assert` leave no journal record, so the journal alone would
 /// call them not run), then, for the first step that has none, how the job left it (`failed` when
 /// it ended stuck or in error, `interrupted` when it paused or was stopped, `running` while the job
@@ -442,7 +452,13 @@ fn step_rows(job: &Job) -> Vec<Value> {
         .map(|s| {
             let done = events.iter().rev().find(|e| e.kind == EventKind::Step && e.step_id.as_deref() == Some(s.id.as_str()));
             let (state, note) = match (done, stopped_at) {
-                (Some(e), _) => ("done", e.msg.clone().unwrap_or_default()),
+                (Some(e), _) => {
+                    let msg = e.msg.as_deref().unwrap_or_default();
+                    match msg.strip_suffix(UNCHECKED) {
+                        Some(sent) => ("sent", sent.to_string()),
+                        None => ("done", msg.to_string()),
+                    }
+                }
                 (None, false) => {
                     stopped_at = true;
                     match status {
@@ -1013,6 +1029,14 @@ impl Daemon {
             (None, Some(e)) => format!("; last error: {e}"),
             _ => String::new(),
         };
+        let unchecked = match st.running {
+            true => 0, // counted once it has ended
+            false => unchecked_steps(job),
+        };
+        let unchecked = match unchecked {
+            0 => String::new(),
+            n => format!(", {n} sent and not checked"),
+        };
         JobStatusResult {
             run_id: job.meta.run_id.clone(),
             device: job.meta.device.clone(),
@@ -1023,7 +1047,7 @@ impl Daemon {
             steps_done: st.done,
             retries: st.retries,
             line: format!(
-                "{} at {step}, {} of {} steps done, {} retries{why}",
+                "{} at {step}, {} of {} steps run{unchecked}, {} retries{why}",
                 st.status, st.done, st.planned, st.retries
             ),
             last_error: st.last_error.clone(),

@@ -29,6 +29,7 @@ pub mod audit;
 pub mod fake;
 pub mod fileguard;
 pub mod frame;
+pub mod front;
 pub mod gate;
 pub mod refs;
 pub mod require;

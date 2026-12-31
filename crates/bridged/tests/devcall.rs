@@ -3,6 +3,7 @@
 //! real one; a wrapper backend adds failure injection and the phone-half hooks (pixel, crop/OCR).
 
 use agentroid_core::fake::{FakeClock, FakeDevice};
+use agentroid_core::front::Front;
 use agentroid_core::gate::{Call, DeviceMode};
 use agentroid_core::transport::{
     Backend, Core, CoreError, DeviceInfo, HealthHint, Input, Outcome, Screenshot, Transport,
@@ -121,6 +122,9 @@ impl DeviceBackend for Wrapped {
     }
     fn health(&mut self, d: &DeviceInfo) -> HealthHint {
         self.inner.health(d)
+    }
+    fn front(&mut self, d: &DeviceInfo) -> Option<Front> {
+        self.inner.front(d)
     }
     fn latest_tree(&mut self, d: &DeviceInfo) -> Option<(String, bool)> {
         self.inner.latest_tree(d)
@@ -386,7 +390,7 @@ fn set_value_reads_back_and_a_canvas_control_is_left_to_the_phone() {
         assert!(r["result"]["text"]
             .as_str()
             .unwrap()
-            .contains("read back \"hello\""));
+            .contains("it reads \"hello\""));
         // the fake's DEL keys do nothing, so the second value is appended: the read-back differs and says so
         let r = c
             .tool(
@@ -1180,7 +1184,7 @@ fn a_ref_from_the_tree_taps_the_same_row_after_a_scroll_and_since_returns_only_t
         let t = r["result"]["text"].as_str().unwrap();
         assert!(t.contains("matched by ref="), "{t}");
         assert!(
-            t.contains("tapped device (750,"),
+            t.contains("tap sent to (750,"),
             "the button is at x 750 and the row is now first: {t}"
         );
         assert_eq!(h.device.lock().unwrap().acted.len(), acted + 1);
@@ -1348,5 +1352,120 @@ fn type_text_by_ref_and_the_modes_still_gate_a_ref_tap() {
             .tool(POCO, json!({ "tool": "tap", "ref": "r000001" }))
             .await;
         assert_eq!(code(&r), REFUSED, "{r}");
+    });
+}
+
+/// What the phone answers to one front read.
+fn front(window: &str, locked: bool) -> String {
+    format!("mCurrentFocus={window}\nmAwake=true\nisKeyguardShowing={locked}\n")
+}
+
+/// Every tool that only sends input, asked twice: the reply of the second call, whose app before is known.
+async fn inputs(c: &mut Client, h: &Harness, after: &str) -> Vec<(String, Value)> {
+    let mut out = vec![];
+    for call in [
+        json!({ "tool": "tap", "x": 100, "y": 650 }),
+        json!({ "tool": "long_press", "x": 100, "y": 650 }),
+        json!({ "tool": "swipe", "x1": 100, "y1": 900, "x2": 100, "y2": 300 }),
+        json!({ "tool": "scroll", "direction": "down" }),
+        json!({ "tool": "type_text", "text": "hi" }),
+        json!({ "tool": "key", "name": "back" }),
+    ] {
+        h.device.lock().unwrap().front_script = vec![
+            front("Window{1 u0 com.one/.Main}", false),
+            after.to_string(),
+        ]
+        .into();
+        c.tool(POCO, call.clone()).await;
+        let r = c.tool(POCO, call).await;
+        let t = r["result"]["text"].as_str().unwrap_or_default().to_string();
+        assert!(t.contains(" sent") && !t.contains("opened"), "{r}");
+        for lie in ["tapped", "typed", "pressed", "swiped", "scrolled"] {
+            assert!(!t.contains(lie), "{t}");
+        }
+        out.push((t, r));
+    }
+    out
+}
+
+#[test]
+fn an_input_reply_says_sent_and_names_what_took_the_front() {
+    run(async {
+        let h = start(DeviceMode::Full);
+        let mut c = Client::leased(&h, POCO).await;
+        let same = front("Window{1 u0 com.one/.Main}", false);
+        for (t, r) in inputs(&mut c, &h, &same).await {
+            assert!(t.ends_with("; not checked"), "{t}");
+            assert_eq!(health_of(&r)["foreground"]["package"], "com.one", "{r}");
+        }
+        for (after, want) in [
+            (
+                front("Window{1 u0 com.two/.Main}", false),
+                "com.two is in front",
+            ),
+            (
+                front(
+                    "Window{1 u0 com.android.permissioncontroller/.Grant}",
+                    false,
+                ),
+                "a permission box (com.android.permissioncontroller) is in front",
+            ),
+            (
+                front("Window{1 u0 NotificationShade}", true),
+                "the lock screen is in front",
+            ),
+            // a window that is slow to come: nothing holds the focus
+            (front("null", false), "no window has the focus"),
+        ] {
+            for (t, r) in inputs(&mut c, &h, &after).await {
+                assert!(t.ends_with(&format!("; not checked; {want}")), "{t}");
+                // the header never shows the app that was there before
+                assert_ne!(health_of(&r)["foreground"]["package"], "com.one", "{r}");
+            }
+        }
+        for (t, r) in inputs(&mut c, &h, "").await {
+            assert!(t.ends_with("; not checked, screen not read"), "{t}");
+            assert!(health_of(&r).get("foreground").is_none(), "{r}");
+        }
+    });
+}
+
+#[test]
+fn a_verified_tap_does_not_say_unchecked_and_a_launch_feeds_the_header() {
+    run(async {
+        let h = start(DeviceMode::Full);
+        let mut c = Client::leased(&h, POCO).await;
+        let r = c
+            .tool(
+                POCO,
+                json!({ "tool": "type_text", "text": "hi", "verify": { "text": "Settings" } }),
+            )
+            .await;
+        let t = r["result"]["text"].as_str().unwrap();
+        assert!(
+            t.contains("verify: met") && !t.contains("not checked"),
+            "{t}"
+        );
+        let r = c
+            .tool(POCO, json!({ "tool": "open_app", "package": "vending" }))
+            .await;
+        assert_eq!(
+            r["result"]["text"], "launch sent; com.android.vending is in front",
+            "{r}"
+        );
+        assert_eq!(
+            health_of(&r)["foreground"]["package"],
+            "com.android.vending"
+        );
+        h.device.lock().unwrap().locked = true;
+        let r = c
+            .tool(POCO, json!({ "tool": "open_app", "package": "vending" }))
+            .await;
+        assert_eq!(
+            r["result"]["text"],
+            "launch sent; NOT com.android.vending: the lock screen is in front",
+            "{r}"
+        );
+        assert_eq!(health_of(&r)["lock"], "locked", "{r}");
     });
 }

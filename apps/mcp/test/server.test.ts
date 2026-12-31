@@ -145,7 +145,7 @@ test("a gate refusal (read_only) is a tool error, and the daemon's message is ke
     assert.equal(e?.kind, "refused");
     assert.equal(e?.code, CODE.REFUSED);
     assert.equal(e?.message, "tap refused: this device is read_only, so it only answers reads");
-    assert.match(res.content[0]?.text ?? "", /Refused by the device-mode gate: tap refused: this device is read_only, so it only answers reads/);
+    assert.match(res.content[0]?.text ?? "", /Refused: tap refused: this device is read_only, so it only answers reads/);
     // reads on the same device are fine
     const ok = await r.call("ui_tree", { device: RO14.device });
     assert.equal(ok.isError, undefined);

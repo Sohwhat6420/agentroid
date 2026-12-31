@@ -9,6 +9,7 @@ use crate::registry::{AcquireError, Registry, ReleaseOutcome};
 use crate::runner::engine::Driver;
 use agentroid_adb_link::runner::Clock;
 use agentroid_core::fileguard::FileOp;
+use agentroid_core::front::Front;
 use agentroid_core::gate::{self, Call, DeviceMode};
 use agentroid_core::settle::{Settle, SettleOpts};
 use agentroid_core::transport::{
@@ -65,6 +66,11 @@ pub trait DeviceBackend: Send {
     /// to the phone: the protected phone rule. Default: nothing known.
     fn health(&mut self, _d: &DeviceInfo) -> HealthHint {
         HealthHint::default()
+    }
+    /// Read what is in front on the phone now (one light shell read, after an acting call the gate let
+    /// through). Default: not known.
+    fn front(&mut self, _d: &DeviceInfo) -> Option<Front> {
+        None
     }
     /// The latest tree a call stored for this phone, with its `interactive_only`; nothing is read.
     fn latest_tree(&mut self, _d: &DeviceInfo) -> Option<(String, bool)> {
@@ -193,6 +199,9 @@ impl<T: Transport + Send, C: Clock + Send> DeviceBackend for CoreBackend<T, C> {
     }
     fn health(&mut self, d: &DeviceInfo) -> HealthHint {
         self.core.health_of(d)
+    }
+    fn front(&mut self, d: &DeviceInfo) -> Option<Front> {
+        self.core.front(d)
     }
     fn latest_tree(&mut self, d: &DeviceInfo) -> Option<(String, bool)> {
         self.core.latest_tree(&d.serial)

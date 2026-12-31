@@ -1119,7 +1119,7 @@ fn battery_saver_got_it_is_dismissed_and_logged() {
     assert!(sink.events.iter().any(|e| e
         .msg
         .as_deref()
-        .is_some_and(|m| m.starts_with("pop-up dismissed"))));
+        .is_some_and(|m| m.starts_with("pop-up dismiss sent"))));
 }
 
 #[test]

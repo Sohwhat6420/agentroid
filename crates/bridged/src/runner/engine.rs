@@ -50,6 +50,8 @@ pub const WALL_CAP_MS: u64 = 4 * 3600 * 1000;
 /// Same screen hash this many times with no new step completed gives `stuck` (assumed; must exceed
 /// 1 + the retry cap of 3, so a step's own retries alone never trip it).
 pub const CYCLE_THRESHOLD: u32 = 5;
+/// The end of the note of a step that sent input and has no post-condition.
+pub const UNCHECKED: &str = "; not checked";
 /// App relaunches per run.
 pub const RELAUNCH_CAP: u32 = 3;
 /// `wait until` / `require` timeout when the step names none.
@@ -592,10 +594,7 @@ impl<'r, D: Driver + ?Sized> Run<'r, '_, D> {
             Stop::Done => self.event(
                 EventKind::Done,
                 None,
-                format!(
-                    "done: {} steps completed, {} executed",
-                    self.done, self.executed
-                ),
+                format!("done: {} steps run, {} executed", self.done, self.executed),
             ),
             // the job view reads `done` + `stopped_by_user` as its Stopped state (JOBVIEW-DESIGN §6)
             Stop::Stopped { step_id } => {
@@ -836,8 +835,13 @@ impl<'r, D: Driver + ?Sized> Run<'r, '_, D> {
                     step,
                     path,
                     format!(
-                        "{} was done before the restart (journal); not sent again",
-                        step.id
+                        "{} was done before the restart (journal); not sent again{}",
+                        step.id,
+                        if post_kind_of(step) == "none" {
+                            UNCHECKED
+                        } else {
+                            ""
+                        }
                     ),
                 );
                 Ok(())
@@ -869,7 +873,7 @@ impl<'r, D: Driver + ?Sized> Run<'r, '_, D> {
             .filter(|n| matches!(n.kind, Kind::Verify | Kind::Require));
         let verdict: Result<String, String> = if post_kind != "none" {
             match self.check_post(step, vars) {
-                Ok(()) => Ok(format!("its post-condition {post_kind} holds")),
+                Ok(_) => Ok(format!("its post-condition {post_kind} holds")),
                 Err(Fail::Stop(s)) => return Err(s),
                 Err(Fail::Retry(why) | Fail::Fatal(why)) => Err(why),
             }
@@ -1195,7 +1199,7 @@ impl<'r, D: Driver + ?Sized> Run<'r, '_, D> {
                 self.event(
                     EventKind::Progress,
                     Some(&step.id),
-                    format!("pop-up dismissed: {} via {how}", d.rule),
+                    format!("pop-up dismiss sent: {} via {how}", d.rule),
                 );
                 self.dismissals.push(d);
                 Ok(())
@@ -1267,7 +1271,7 @@ impl<'r, D: Driver + ?Sized> Run<'r, '_, D> {
         self.event(
             EventKind::Progress,
             Some(&step.id),
-            format!("{pkg} had left the screen; relaunched ({n} of {cap})"),
+            format!("{pkg} was not in front; launch sent again ({n} of {cap})"),
         );
         Ok(())
     }
@@ -1428,13 +1432,14 @@ impl<'r, D: Driver + ?Sized> Run<'r, '_, D> {
         }
     }
 
-    fn check_post(&mut self, step: &Step, vars: &Map<String, Value>) -> Result<(), Fail> {
+    /// What the step may say about its result: read back and met, or not checked at all.
+    fn check_post(&mut self, step: &Step, vars: &Map<String, Value>) -> Result<&'static str, Fail> {
         let Some(post) = &step.post else {
-            return Ok(());
+            return Ok(UNCHECKED);
         };
         let kind = post.get("kind").and_then(Value::as_str).unwrap_or("none");
         if kind == "none" {
-            return Ok(());
+            return Ok(UNCHECKED);
         }
         let obs = self
             .observe(step)
@@ -1450,7 +1455,8 @@ impl<'r, D: Driver + ?Sized> Run<'r, '_, D> {
                     .ok_or_else(|| Fail::Fatal("post needs select".into()))?;
                 let sel = sel.to_core(vars).map_err(Fail::Fatal)?;
                 let found = self.find(Some(&obs), &sel, 0).is_ok();
-                found == (kind == "present")
+                // a screen that does not parse shows neither presence nor absence
+                found == (kind == "present") && parse(&obs.xml, false).is_ok()
             }
             "text_equals" => {
                 let want = subst(post.get("text").and_then(Value::as_str).unwrap_or(""), vars)
@@ -1462,7 +1468,7 @@ impl<'r, D: Driver + ?Sized> Run<'r, '_, D> {
             other => return Err(Fail::Fatal(format!("post kind {other:?} is not supported"))),
         };
         if met {
-            Ok(())
+            Ok("; check met")
         } else {
             Err(Fail::Retry(format!("post-condition {kind} not met")))
         }
@@ -1499,8 +1505,8 @@ impl<'r, D: Driver + ?Sized> Run<'r, '_, D> {
                         target: Target::Select(sel.clone()),
                     }],
                 )?;
-                self.check_post(step, vars)?;
-                Ok(format!("tapped {sel}"))
+                let seen = self.check_post(step, vars)?;
+                Ok(format!("tap sent: {sel}{seen}"))
             }
             Kind::Type => {
                 let raw = step
@@ -1526,8 +1532,8 @@ impl<'r, D: Driver + ?Sized> Run<'r, '_, D> {
                 });
                 // the text itself never goes into the journal or the events (it may be a secret)
                 self.act(step, format!("type {n} characters{into}"), &calls)?;
-                self.check_post(step, vars)?;
-                Ok(format!("typed {n} characters{into}"))
+                let seen = self.check_post(step, vars)?;
+                Ok(format!("{n} characters sent{into}{seen}"))
             }
             Kind::Scroll => {
                 let dir = step.direction.clone().unwrap_or_else(|| "down".into());
@@ -1538,8 +1544,8 @@ impl<'r, D: Driver + ?Sized> Run<'r, '_, D> {
                         direction: dir.clone(),
                     }],
                 )?;
-                self.check_post(step, vars)?;
-                Ok(format!("scrolled {dir}"))
+                let seen = self.check_post(step, vars)?;
+                Ok(format!("scroll {dir} sent{seen}"))
             }
             Kind::Back => {
                 self.act(
@@ -1549,8 +1555,8 @@ impl<'r, D: Driver + ?Sized> Run<'r, '_, D> {
                         name: "back".into(),
                     }],
                 )?;
-                self.check_post(step, vars)?;
-                Ok("pressed back".into())
+                let seen = self.check_post(step, vars)?;
+                Ok(format!("back sent{seen}"))
             }
             Kind::SetValue => self.unsupported(
                 step,
@@ -1715,6 +1721,14 @@ impl<'r, D: Driver + ?Sized> Run<'r, '_, D> {
             Kind::ForEach => Err(Fail::Fatal("for_each is run by the walker".into())),
         }
     }
+}
+
+fn post_kind_of(step: &Step) -> &str {
+    step.post
+        .as_ref()
+        .and_then(|p| p.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("none")
 }
 
 fn post_of(step: &Step) -> Value {

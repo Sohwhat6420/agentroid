@@ -233,7 +233,7 @@ test("run_steps = job_start {steps, app, mode: sync}: the server polls, rows com
     assert.equal(sc(ok).data?.status, "done");
     assert.deepEqual((sc(ok).data?.steps as { status: string }[]).map((s) => s.status), ["done"]);
     assert.match(text(ok), /\n {2}s1 done/);
-    assert.match(text(ok), /receipt: outcome done, 1 steps done/);
+    assert.match(text(ok), /receipt: outcome done, 1 steps run/);
     assert.ok(r.fake.callsTo("job.status") >= 2, "polled until the job left running");
     assert.deepEqual(r.fake.requests.map((q) => q.method).filter((m) => m.startsWith("job.")), ["job.start", ...Array(r.fake.callsTo("job.status")).fill("job.status"), "job.receipt"], "no other daemon call holds the connection");
     const runId = String(sc(ok).data?.run_id);

@@ -279,7 +279,10 @@ fn two_clients_one_device_second_acquire_is_refused_naming_the_holder() {
         assert!(r["result"]["image_bytes"].as_u64().unwrap() > 0);
         let r = a.call("device.call", tap_point()).await;
         assert!(
-            r["result"]["text"].as_str().unwrap().starts_with("tapped"),
+            r["result"]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("tap sent"),
             "{r}"
         );
         assert_eq!(h.device.lock().unwrap().acted.len(), 1);

@@ -127,8 +127,33 @@ pub fn am_start_line(args: &[String]) -> String {
     format!("am start -W {}", q.join(" "))
 }
 
-/// Read `am start -W` output: `Ok("status=ok activity=...")` or the error text.
-pub fn parse_am_start(out: &str) -> Result<String, String> {
+/// What `am start -W` printed when it did not fail.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AmStart {
+    /// `ok`, `timeout`, or empty when Android printed none.
+    pub status: String,
+    /// The activity Android says it started.
+    pub activity: Option<String>,
+    pub warning: Option<String>,
+}
+
+impl AmStart {
+    /// What Android itself reported against the launch, for the end of a reply; empty when all was well.
+    pub fn note(&self) -> String {
+        let mut s = match self.status.as_str() {
+            "ok" => String::new(),
+            "" => "; Android gave no status".into(),
+            other => format!("; Android: status {other}"),
+        };
+        if let Some(w) = &self.warning {
+            s += &format!(" ({w})");
+        }
+        s
+    }
+}
+
+/// Read `am start -W` output: what it reported, or the error text.
+pub fn parse_am_start(out: &str) -> Result<AmStart, String> {
     let bad = out.lines().any(|l| {
         l.starts_with("Error") || l.contains("Exception") || l.contains("unable to resolve")
     });
@@ -139,14 +164,14 @@ pub fn parse_am_start(out: &str) -> Result<String, String> {
         out.lines()
             .find_map(|l| l.trim().strip_prefix(prefix).map(|r| r.trim().to_string()))
     };
-    let mut s = format!("status={}", find("Status:").unwrap_or_else(|| "?".into()));
-    if let Some(a) = find("Activity:") {
-        s += &format!(" activity={a}");
-    }
-    if let Some(w) = out.lines().find(|l| l.starts_with("Warning: ")) {
-        s += &format!(" ({w})");
-    }
-    Ok(s)
+    Ok(AmStart {
+        status: find("Status:").unwrap_or_default(),
+        activity: find("Activity:"),
+        warning: out
+            .lines()
+            .find(|l| l.starts_with("Warning: "))
+            .map(str::to_string),
+    })
 }
 
 /// Did injecting input fail because the phone refuses it (Xiaomi's extra switch)?
@@ -214,12 +239,27 @@ pub fn parse_unlock(out: &str) -> String {
             ""
         }
     )];
-    parts.push(if out.contains("swiped") {
-        "lock screen swiped away".into()
-    } else {
-        "no lock screen was showing".into()
+    // only the read AFTER the swipe says whether the lock screen went
+    let unlocked = out.lines().any(|l| {
+        l.starts_with("after:")
+            && (l.contains("isKeyguardShowing=false") || l.contains("mShowingLockscreen=false"))
     });
-    parts.push(format!("now {}", after.unwrap_or_else(|| "?".into())));
+    let swiped = out.lines().any(|l| l.trim() == "swiped");
+    parts.push(
+        match (swiped, still_locked, unlocked) {
+            (true, false, true) => "swiped up, lock screen gone",
+            (true, true, _) => "swiped up",
+            (false, false, true) => "no lock screen showing",
+            (false, true, _) => "lock screen showing, not swiped",
+            (true, false, false) => "swiped up, lock state not read",
+            (false, false, false) => "lock state not read",
+        }
+        .into(),
+    );
+    parts.push(match after {
+        Some(a) => format!("now {a}"),
+        None => "screen state not read".into(),
+    });
     if still_locked {
         parts.push("STILL LOCKED: a PIN, pattern or password is probably set; that is for the phone's owner to enter".into());
     }
@@ -299,12 +339,21 @@ mod tests {
     #[test]
     fn am_start_output() {
         let ok = "Starting: Intent { cmp=com.android.settings/.Settings }\nStatus: ok\nLaunchState: COLD\nActivity: com.android.settings/.Settings\nTotalTime: 300\n";
+        let am = parse_am_start(ok).unwrap();
         assert_eq!(
-            parse_am_start(ok).unwrap(),
-            "status=ok activity=com.android.settings/.Settings"
+            am.activity.as_deref(),
+            Some("com.android.settings/.Settings")
         );
+        assert_eq!(am.note(), "");
+        // a launch Android gave up waiting for, or said nothing about, is not a quiet success
+        let note = |s: &str| parse_am_start(s).unwrap().note();
+        assert_eq!(note("Status: timeout\n"), "; Android: status timeout");
+        assert_eq!(note(""), "; Android gave no status");
         assert!(parse_am_start("Error: Activity class {x/y} does not exist.").is_err());
-        assert!(parse_am_start("Status: ok\nWarning: Activity not started, its current task has been brought to the front\n").unwrap().contains("Warning"));
+        assert_eq!(
+            note("Status: ok\nWarning: Activity not started, its current task has been brought to the front\n"),
+            " (Warning: Activity not started, its current task has been brought to the front)"
+        );
     }
 
     #[test]
@@ -337,12 +386,21 @@ mod tests {
         let s = parse_unlock(out);
         assert!(
             s.contains("DOZING")
-                && s.contains("lock screen swiped away")
+                && s.contains("swiped up, lock screen gone")
                 && s.contains("now Awake")
                 && !s.contains("STILL LOCKED"),
             "{s}"
         );
         let locked = "before:mWakefulness=Awake\nafter:mWakefulness=Awake isKeyguardShowing=true\ndisabled:false\n";
         assert!(parse_unlock(locked).contains("STILL LOCKED"));
+        // a swipe that left the lock screen up never says it went
+        let s = parse_unlock("before:mWakefulness=Dozing\nswiped\nafter:mWakefulness=Awake isKeyguardShowing=true\ndisabled:false\n");
+        assert!(s.contains("STILL LOCKED") && !s.contains("gone"), "{s}");
+        // nothing read after it: neither the lock nor the screen is claimed
+        let s = parse_unlock("before:mWakefulness=Dozing\nswiped\nafter:\n");
+        assert!(
+            s.contains("lock state not read") && s.contains("screen state not read"),
+            "{s}"
+        );
     }
 }
