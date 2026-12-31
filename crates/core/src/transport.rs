@@ -1392,7 +1392,12 @@ impl<T: Transport, C: Clock> Core<T, C> {
                     m.x,
                     m.y,
                     m.display,
-                    format!("({x},{y}) in {}{tail}", frame.describe()),
+                    // a device point that was sent as given is not said twice
+                    if (*x, *y) == (f64::from(m.x), f64::from(m.y)) {
+                        format!("{}{tail}", frame.describe())
+                    } else {
+                        format!("({x},{y}) in {}{tail}", frame.describe())
+                    },
                     None,
                 ))
             }
@@ -2349,7 +2354,7 @@ mod tests {
 
     #[test]
     fn a_wait_cut_short_says_so() {
-        let mut w = |seconds| core().call(None, &Call::Wait { seconds }).unwrap().text;
+        let w = |seconds| core().call(None, &Call::Wait { seconds }).unwrap().text;
         assert_eq!(w(2.0), "waited 2 s");
         assert_eq!(w(60.0), "waited 10 s (the most one call waits)");
     }
