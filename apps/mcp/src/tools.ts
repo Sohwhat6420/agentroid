@@ -172,7 +172,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: "open_app",
-    description: "Launch an app by package name; says what is in front after.",
+    description: "Launch an app; says what is in front.",
     input: act({ package: S }, ["package"], false),
     data: TEXT,
     read: false, minimal: false, route: "device_call", daemon: "served",
